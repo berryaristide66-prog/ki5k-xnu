@@ -167,28 +167,16 @@ jobs:
                   break
           vc.write_text("".join(vlines))
 
-          # 5. Define 3 missing swap constants in vm_compressor_backing_store.c (BCM2837)
+          # 5. Define 3 missing swap constants at LINE 0 of vm_compressor_backing_store.c (outside ALL #ifs!)
           bs = pathlib.Path("osfmk/vm/vm_compressor_backing_store.c")
-          blines = bs.read_text().splitlines(True)
-          last_inc = 0
-          for idx, ln in enumerate(blines):
-              if ln.strip().startswith("#include"):
-                  last_inc = idx
           swap_defs = (
-              "\n/* ki5k BCM2837 defaults */\n"
-              "#ifndef VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM\n"
+              "/* ki5k BCM2837 defaults */\n"
               "#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM 100\n"
-              "#endif\n"
-              "#ifndef VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM\n"
               "#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM 1\n"
-              "#endif\n"
-              "#ifndef VM_SWAP_MIN_VOLUME_CAPACITY\n"
               "#define VM_SWAP_MIN_VOLUME_CAPACITY (2ULL * 1024 * 1024 * 1024)\n"
-              "#endif\n"
           )
-          blines.insert(last_inc + 1, swap_defs)
-          bs.write_text("".join(blines))
-          print(f"Inserted swap defines in vm_compressor_backing_store.c after line {last_inc+1}")
+          bs.write_text(swap_defs + bs.read_text())
+          print("Prepended swap defines at line 0 of vm_compressor_backing_store.c")
 
           # 6. Add kernelContent field to struct IORPC for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
