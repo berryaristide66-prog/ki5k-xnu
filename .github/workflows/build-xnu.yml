@@ -29,9 +29,14 @@ jobs:
         run: |
           AV_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/AvailabilityVersions.git 'refs/tags/AvailabilityVersions-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
           LP_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libplatform.git 'refs/tags/libplatform-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          echo "XNU=${{ github.event.inputs.xnu_tag }} AV=$AV_TAG LP=$LP_TAG"
+          LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-141*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          if [ -z "$LD_TAG" ]; then
+            LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-14*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          fi
+          echo "XNU=${{ github.event.inputs.xnu_tag }} AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
           echo "av=$AV_TAG" >> "$GITHUB_OUTPUT"
           echo "lp=$LP_TAG" >> "$GITHUB_OUTPUT"
+          echo "ld=$LD_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Clone Apple open-source repos (shallow)
         run: |
@@ -40,19 +45,36 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.xnu_tag }}" https://github.com/apple-oss-distributions/xnu.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.av }}" https://github.com/apple-oss-distributions/AvailabilityVersions.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.lp }}" https://github.com/apple-oss-distributions/libplatform.git
+          git clone --depth 1 --branch "${{ steps.tags.outputs.ld }}" https://github.com/apple-oss-distributions/libdispatch.git
 
-      - name: Install availability.pl + libplatform os/ headers
+      - name: Install availability.pl + libplatform/firehose headers
         run: |
           set -o pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FAKEROOT="$RUNNER_TEMP/fakeroot"
           cd "$RUNNER_TEMP/work/AvailabilityVersions"
           make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log"
-          sudo mkdir -p "$SDK/usr/local/libexec" "$SDK/usr/local/include/os" "$SDK/usr/local/include/firehose" "$SDK/usr/local/lib/kernel"
+          sudo mkdir -p \
+            "$SDK/usr/local/libexec" \
+            "$SDK/usr/local/include/os" \
+            "$SDK/usr/local/include/kernel/os" \
+            "$SDK/usr/local/include/firehose" \
+            "$SDK/usr/local/lib/kernel"
           sudo cp "$FAKEROOT/usr/local/libexec/availability.pl" "$SDK/usr/local/libexec/availability.pl"
           sudo chmod +x "$SDK/usr/local/libexec/availability.pl"
           sudo cp -R "$RUNNER_TEMP/work/libplatform/include/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
           sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
+
+          # Install firehose headers from libdispatch (no xcodebuild needed!)
+          UNIFDEF=$(xcrun --find unifdef)
+          for h in "$RUNNER_TEMP/work/libdispatch/os/firehose"*.h; do
+            bn=$(basename "$h")
+            sudo "$UNIFDEF" -x 2 -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI \
+              -o "$SDK/usr/local/include/kernel/os/$bn" "$h" || [ $? -eq 1 ]
+            sudo cp "$SDK/usr/local/include/kernel/os/$bn" "$SDK/usr/local/include/os/$bn"
+          done
+          find "$RUNNER_TEMP/work/libdispatch" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/firehose/" \;
+          ls -la "$SDK/usr/local/include/os/firehose"* "$SDK/usr/local/include/kernel/os/firehose"*
 
       - name: Build arm64 libfirehose_kernel.a stub (5 symbols)
         run: |
@@ -70,25 +92,18 @@ jobs:
           EOF
           clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/fh_stub.c" -o "$RUNNER_TEMP/stubs/fh_stub.o"
           sudo libtool -static -o "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" "$RUNNER_TEMP/stubs/fh_stub.o"
-          # Empty platform archive stub
           echo "void _ki5k_empty_stub(void) {}" > "$RUNNER_TEMP/stubs/empty.c"
           clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/empty.c" -o "$RUNNER_TEMP/stubs/empty.o"
           libtool -static -o "$RUNNER_TEMP/stubs/lib${{ github.event.inputs.machine_config }}.os.DEVELOPMENT.a" "$RUNNER_TEMP/stubs/empty.o"
-          ls -la "$SDK/usr/local/lib/kernel/" "$RUNNER_TEMP/stubs/"
 
       - name: Patch xnu-8796.141.3 for pure ARM64 (non-PAC) + Xcode 16
         run: |
           cd "$RUNNER_TEMP/work/xnu"
-          echo "=== nos_arm references ==="
-          grep -rn "nos_arm" config/ osfmk/conf/ || true
-          echo "=== MASTER.arm64.bcm2837 ==="
-          grep -E "^(machine|options.*PMAP|options.*ARM|options.*NOS|cpu)" config/MASTER.arm64.bcm2837 || true
-
           python3 - "$RUNNER_TEMP/stubs" <<'PY'
           import sys, pathlib, re
           stubs_dir = sys.argv[1]
 
-          # 1. Force pure arm64 (non-PAC) instead of arm64e + remove dropped clang flag + redirect KernelSupport
+          # 1. Force pure arm64 (non-PAC), drop removed clang flag, redirect KernelSupport
           for p in pathlib.Path("makedefs").rglob("*"):
               if p.is_file():
                   try:
@@ -107,7 +122,6 @@ jobs:
                       p.write_text(s)
                       print("Patched:", p)
 
-          # 2. Ensure config/ redirects KernelSupport if referenced
           for p in pathlib.Path("config").rglob("*"):
               if p.is_file():
                   try:
@@ -118,13 +132,27 @@ jobs:
                       p.write_text(s.replace("/System/Library/KernelSupport", stubs_dir))
                       print("Patched:", p)
 
-          # 3. Fix uio_stackbuf_t alignment error in Clang 17+
+          # 2. Fix uio_stackbuf_t alignment error in Clang 17+
           uio = pathlib.Path("bsd/sys/uio_internal.h")
           us = uio.read_text()
           old_uio = "typedef char __attribute__((aligned(_Alignof(union iovecs)))) uio_stackbuf_t;"
           if old_uio in us:
               uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
               print("Patched bsd/sys/uio_internal.h")
+
+          # 3. Fix duplicate member 'reserved10' in osfmk/arm/pmap/pmap.h (BCM2837 typo)
+          pmh = pathlib.Path("osfmk/arm/pmap/pmap.h")
+          lines = pmh.read_text().splitlines(True)
+          print("--- pmap.h lines 435..455 BEFORE ---")
+          print("".join(f"{i}: {lines[i-1]}" for i in range(435, min(456, len(lines)+1))))
+          seen = 0
+          for idx, line in enumerate(lines):
+              if "reserved10" in line:
+                  seen += 1
+                  if seen >= 2:
+                      lines[idx] = line.replace("reserved10", f"reserved10_{seen}")
+                      print(f"Renamed duplicate reserved10 at line {idx+1}: {lines[idx].strip()}")
+          pmh.write_text("".join(lines))
 
           # 4. Add kernelContent field to struct IORPC for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
@@ -137,13 +165,6 @@ jobs:
                   if n:
                       iorpc.write_text(new_ir)
                       print(f"Patched {n} struct IORPC in {iorpc}")
-
-          # 5. Ensure nos_arm_asm and nos_arm_pmap are always built in files.arm64
-          fa = pathlib.Path("osfmk/conf/files.arm64")
-          fas = fa.read_text()
-          # Check if nos_arm_asm / nos_arm_pmap are missing in bcm2837 config; if so print
-          bcm = pathlib.Path("config/MASTER.arm64.bcm2837").read_text()
-          print("nos_arm in bcm2837:", "nos_arm" in bcm)
           PY
 
       - name: Compile & Link XNU-8796.141.3 (ARM64 non-PAC)
