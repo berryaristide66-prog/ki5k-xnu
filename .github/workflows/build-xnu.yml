@@ -98,11 +98,7 @@ jobs:
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/work/xnu"
-          {
-            echo "=== freezer_context_global across osfmk/vm ==="
-            grep -rn -C 3 "freezer_context_global" osfmk/vm/ || true
-
-            python3 - "$RUNNER_TEMP/stubs" <<'PY'
+          python3 - "$RUNNER_TEMP/stubs" <<'PY' 2>&1 | tee "$RUNNER_TEMP/patch.log"
           import sys, pathlib, re
           stubs_dir = sys.argv[1]
 
@@ -155,30 +151,24 @@ jobs:
                       print(f"Renamed duplicate reserved10 at line {idx+1}")
           pmh.write_text("".join(lines))
 
-          # 4. Pull freezer_context_global declaration outside its #if guard in vm_compressor.c (keep config_freeze off!)
+          # 4. Declare freezer_context_global at true #if-depth 0 after line 160 in vm_compressor.c
           vc = pathlib.Path("osfmk/vm/vm_compressor.c")
           vlines = vc.read_text().splitlines(True)
-          for i, ln in enumerate(vlines):
-              if "freezer_context_global" in ln and ("struct" in ln or "freezer_context" in ln or ln.strip().startswith("static ")):
-                  # Walk upward to find the nearest enclosing #if
-                  if_cond = None
-                  depth = 0
-                  for j in range(i - 1, max(-1, i - 60), -1):
-                      s = vlines[j].strip()
-                      if s.startswith("#endif"):
-                          depth += 1
-                      elif s.startswith("#if"):
-                          if depth == 0:
-                              if_cond = s
-                              break
-                          depth -= 1
-                  print(f"Decl at line {i+1}: {ln.strip()} (enclosing: {if_cond})")
-                  if if_cond and ";" in ln:
-                      # Wrap ONLY that declaration line out of the #if guard
-                      vlines[i] = f"#endif\n{ln}{if_cond}\n"
-                      vc.write_text("".join(vlines))
-                      print("Exposed freezer_context_global declaration outside", if_cond)
-                      break
+          depth = 0
+          inserted = False
+          for idx, ln in enumerate(vlines):
+              st = ln.strip()
+              if st.startswith("#if"):
+                  depth += 1
+              elif st.startswith("#endif"):
+                  depth = max(0, depth - 1)
+              if idx >= 160 and depth == 0 and not inserted:
+                  vlines.insert(idx + 1, "\nstruct freezer_context freezer_context_global; /* ki5k */\n")
+                  inserted = True
+                  print(f"Inserted tentative freezer_context_global at depth 0 after line {idx+1}")
+                  break
+          assert inserted, "Could not find depth 0 insertion point in vm_compressor.c"
+          vc.write_text("".join(vlines))
 
           # 5. Add kernelContent field to struct IORPC for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
@@ -192,7 +182,6 @@ jobs:
                       iorpc.write_text(new_ir)
                       print(f"Patched {n} struct IORPC in {iorpc}")
           PY
-          } 2>&1 | tee "$RUNNER_TEMP/patch.log"
 
       - name: Compile & Link XNU-8796.141.3 (ARM64 non-PAC)
         run: |
