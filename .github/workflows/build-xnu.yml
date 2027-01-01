@@ -94,7 +94,7 @@ jobs:
           clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/empty.c" -o "$RUNNER_TEMP/stubs/empty.o"
           libtool -static -o "$RUNNER_TEMP/stubs/lib${{ github.event.inputs.machine_config }}.os.DEVELOPMENT.a" "$RUNNER_TEMP/stubs/empty.o"
 
-      - name: Patch xnu-8796.141.3 for pure ARM64 (non-PAC) + Xcode 16
+      - name: Patch xnu-8796.141.3 for pure ARM64 (non-PAC) + full asm/pmap
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/work/xnu"
@@ -167,7 +167,7 @@ jobs:
                   break
           vc.write_text("".join(vlines))
 
-          # 5. Define 3 missing swap constants at LINE 0 of vm_compressor_backing_store.c (outside ALL #ifs!)
+          # 5. Define 3 missing swap constants at line 0 of vm_compressor_backing_store.c
           bs = pathlib.Path("osfmk/vm/vm_compressor_backing_store.c")
           swap_defs = (
               "/* ki5k BCM2837 defaults */\n"
@@ -189,6 +189,30 @@ jobs:
                   if n:
                       iorpc.write_text(new_ir)
                       print(f"Patched {n} struct IORPC in {iorpc}")
+
+          # 7. Enable nos_arm_asm and nos_arm_pmap sources (start.s, locore.s, caches_asm.s, pmap.c, etc.)!
+          print("=== Enabling nos_arm_* in osfmk/conf/ ===")
+          for fp in pathlib.Path("osfmk/conf").glob("files*"):
+              flines = fp.read_text().splitlines(True)
+              changed = False
+              for i, ln in enumerate(flines):
+                  if "nos_arm_asm" in ln or "nos_arm_pmap" in ln:
+                      print(f"  {fp}:{i+1} BEFORE: {ln.strip()}")
+                      # Replace 'optional nos_arm_asm ...' or 'optional nos_arm_pmap ...' with 'standard'
+                      new_ln = re.sub(r'\boptional\s+nos_arm_(?:asm|pmap)(?:\s+\S+)*', 'standard', ln)
+                      # If it's a single-line entry referencing a file that exists, apply it
+                      src = ln.strip().split()[0]
+                      if pathlib.Path(src).exists() and new_ln != ln:
+                          flines[i] = new_ln
+                          print(f"  {fp}:{i+1} AFTER : {new_ln.strip()}")
+                          changed = True
+              if changed:
+                  fp.write_text("".join(flines))
+          print("=== osfmk/arm/pmap/ contents ===")
+          pmap_dir = pathlib.Path("osfmk/arm/pmap")
+          if pmap_dir.exists():
+              for x in sorted(pmap_dir.iterdir()):
+                  print(" ", x)
           PY
 
       - name: Compile & Link XNU-8796.141.3 (ARM64 non-PAC)
