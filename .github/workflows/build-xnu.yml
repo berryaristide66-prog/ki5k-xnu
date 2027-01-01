@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       xnu_tag:
-        description: "XNU tag (leave auto for latest xnu-8796.*)"
+        description: "XNU tag (auto = latest xnu-8796.*)"
         required: false
-        default: "auto"
+        default: "xnu-8796.141.3"
       machine_config:
         description: "MACHINE_CONFIG (e.g. VMAPPLE or T8015)"
         required: false
@@ -18,60 +18,43 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Check Xcode versions & pick oldest matching SDK
+      - name: Check Xcode environment
         run: |
-          ls -d /Applications/Xcode*.app
-          OLDEST_XC=$(ls -d /Applications/Xcode_15*.app /Applications/Xcode_14*.app 2>/dev/null | sort -V | head -n 1 || true)
-          if [ -n "$OLDEST_XC" ]; then
-            echo "Selecting $OLDEST_XC"
-            sudo xcode-select -s "$OLDEST_XC/Contents/Developer"
-          fi
           sw_vers
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
 
-      - name: Resolve XNU-8796 & dependency tags
+      - name: Resolve dependency tags
         id: tags
         run: |
-          if [ "${{ github.event.inputs.xnu_tag }}" = "auto" ]; then
-            XNU_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/xnu.git 'refs/tags/xnu-8796*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          else
-            XNU_TAG="${{ github.event.inputs.xnu_tag }}"
-          fi
           AV_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/AvailabilityVersions.git 'refs/tags/AvailabilityVersions-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
           LP_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libplatform.git 'refs/tags/libplatform-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
           LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          echo "XNU=$XNU_TAG AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
-          {
-            echo "xnu=$XNU_TAG"
-            echo "av=$AV_TAG"
-            echo "lp=$LP_TAG"
-            echo "ld=$LD_TAG"
-          } >> "$GITHUB_OUTPUT"
+          echo "XNU=${{ github.event.inputs.xnu_tag }} AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
+          echo "av=$AV_TAG" >> "$GITHUB_OUTPUT"
+          echo "lp=$LP_TAG" >> "$GITHUB_OUTPUT"
+          echo "ld=$LD_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Clone Apple open-source repos (shallow)
         run: |
           mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/fakeroot"
           cd "$RUNNER_TEMP/work"
-          git clone --depth 1 --branch "${{ steps.tags.outputs.xnu }}" https://github.com/apple-oss-distributions/xnu.git
+          git clone --depth 1 --branch "${{ github.event.inputs.xnu_tag }}" https://github.com/apple-oss-distributions/xnu.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.av }}" https://github.com/apple-oss-distributions/AvailabilityVersions.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.lp }}" https://github.com/apple-oss-distributions/libplatform.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.ld }}" https://github.com/apple-oss-distributions/libdispatch.git
 
-      - name: Install ONLY availability.pl + libplatform os/ headers (keep SDK intact!)
+      - name: Install availability.pl + libplatform os/ headers
         run: |
           set -o pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FAKEROOT="$RUNNER_TEMP/fakeroot"
-
           cd "$RUNNER_TEMP/work/AvailabilityVersions"
           make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log"
-          sudo mkdir -p "$SDK/usr/local/libexec" "$SDK/usr/local/include/os" "$SDK/usr/local/include/firehose"
+          sudo mkdir -p "$SDK/usr/local/libexec" "$SDK/usr/local/include/os" "$SDK/usr/local/include/firehose" "$SDK/usr/local/lib/kernel"
           sudo cp "$FAKEROOT/usr/local/libexec/availability.pl" "$SDK/usr/local/libexec/availability.pl"
           sudo chmod +x "$SDK/usr/local/libexec/availability.pl"
-
-          # Copy ONLY os/ private headers (never touch sys/cdefs.h!)
           sudo cp -R "$RUNNER_TEMP/work/libplatform/include/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
           sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
 
@@ -86,19 +69,56 @@ jobs:
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/libkern" \
+            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
+            OTHER_CFLAGS="-Wno-error" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
           sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
           sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
+          echo "=== Firehose artifacts ==="
           find "$SDK/usr/local/lib" -name "*firehose*" 2>/dev/null || true
+          tail -n 20 "$RUNNER_TEMP/firehose.log"
 
-      - name: Compile XNU-8796 (ARM64)
+      - name: Apply Xcode 16 compatibility patches to xnu-8796.141.3
+        run: |
+          cd "$RUNNER_TEMP/work/xnu"
+          python3 - <<'PY'
+          import pathlib, re
+
+          # 1. Remove removed clang flag -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang
+          for p in pathlib.Path("makedefs").rglob("*"):
+              if p.is_file():
+                  try:
+                      s = p.read_text()
+                  except Exception:
+                      continue
+                  if "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" in s:
+                      ns = re.sub(r'(-Xclang\s+)?-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang', '', s)
+                      p.write_text(ns)
+                      print("Patched clang flag in:", p)
+
+          # 2. Fix uio_stackbuf_t alignment-of-array-element error in Clang 17+
+          uio = pathlib.Path("bsd/sys/uio_internal.h")
+          us = uio.read_text()
+          old_uio = "typedef char __attribute__((aligned(_Alignof(union iovecs)))) uio_stackbuf_t;"
+          assert old_uio in us, "uio_stackbuf_t typedef not found!"
+          uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
+          print("Patched bsd/sys/uio_internal.h")
+
+          # 3. Add kernelContent field to IORPC for Xcode 16's newer iig
+          iorpc = pathlib.Path("iokit/DriverKit/IORPC.h")
+          ir = iorpc.read_text()
+          if "kernelContent" not in ir:
+              m = re.search(r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)', ir, re.S)
+              assert m, "struct IORPC replySize not found!"
+              ir = ir[:m.end()] + "\n    IORPCMessage * kernelContent;" + ir[m.end():]
+              iorpc.write_text(ir)
+              print("Patched iokit/DriverKit/IORPC.h (added kernelContent)")
+          PY
+
+      - name: Compile XNU-8796.141.3 (ARM64)
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/work/xnu"
-          # Remove deprecated Clang flag dropped in Xcode 16 (handle -Xclang pair too!)
-          grep -rl "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" makedefs/ | \
-            xargs sed -i '' -E 's/-Xclang[[:space:]]+-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang//g; s/-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang//g'
           NCPU=$(sysctl -n hw.ncpu)
           make -j"$NCPU" \
             SDKROOT=macosx \
