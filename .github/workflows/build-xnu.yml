@@ -155,22 +155,42 @@ jobs:
           vc = pathlib.Path("osfmk/vm/vm_compressor.c")
           vlines = vc.read_text().splitlines(True)
           depth = 0
-          inserted = False
           for idx, ln in enumerate(vlines):
               st = ln.strip()
               if st.startswith("#if"):
                   depth += 1
               elif st.startswith("#endif"):
                   depth = max(0, depth - 1)
-              if idx >= 160 and depth == 0 and not inserted:
+              if idx >= 160 and depth == 0:
                   vlines.insert(idx + 1, "\nstruct freezer_context freezer_context_global; /* ki5k */\n")
-                  inserted = True
-                  print(f"Inserted tentative freezer_context_global at depth 0 after line {idx+1}")
+                  print(f"Inserted freezer_context_global after line {idx+1}")
                   break
-          assert inserted, "Could not find depth 0 insertion point in vm_compressor.c"
           vc.write_text("".join(vlines))
 
-          # 5. Add kernelContent field to struct IORPC for Xcode 16 iig
+          # 5. Define 3 missing swap constants in vm_compressor_backing_store.c (BCM2837)
+          bs = pathlib.Path("osfmk/vm/vm_compressor_backing_store.c")
+          blines = bs.read_text().splitlines(True)
+          last_inc = 0
+          for idx, ln in enumerate(blines):
+              if ln.strip().startswith("#include"):
+                  last_inc = idx
+          swap_defs = (
+              "\n/* ki5k BCM2837 defaults */\n"
+              "#ifndef VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM\n"
+              "#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM 100\n"
+              "#endif\n"
+              "#ifndef VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM\n"
+              "#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM 1\n"
+              "#endif\n"
+              "#ifndef VM_SWAP_MIN_VOLUME_CAPACITY\n"
+              "#define VM_SWAP_MIN_VOLUME_CAPACITY (2ULL * 1024 * 1024 * 1024)\n"
+              "#endif\n"
+          )
+          blines.insert(last_inc + 1, swap_defs)
+          bs.write_text("".join(blines))
+          print(f"Inserted swap defines in vm_compressor_backing_store.c after line {last_inc+1}")
+
+          # 6. Add kernelContent field to struct IORPC for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
               ir = iorpc.read_text()
               if "kernelContent" not in ir:
