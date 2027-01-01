@@ -64,33 +64,33 @@ jobs:
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FHROOT="$RUNNER_TEMP/fhroot"
           mkdir -p "$FHROOT"
-          # Stage firehose headers where firehose_buffer.c expects them
-          sudo cp -R "$RUNNER_TEMP/work/libdispatch/src/firehose/"*.h "$SDK/usr/local/include/firehose/" 2>/dev/null || true
-          sudo cp -R "$RUNNER_TEMP/work/libdispatch/private/firehose/"*.h "$SDK/usr/local/include/firehose/" 2>/dev/null || true
+          # Stage EVERY firehose header + os/ headers from libdispatch into SDK
+          find "$RUNNER_TEMP/work/libdispatch" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/firehose/" \;
+          find "$RUNNER_TEMP/work/libdispatch" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/" \;
+          sudo cp -R "$RUNNER_TEMP/work/libdispatch/os/"*.h "$SDK/usr/local/include/os/" 2>/dev/null || true
+          echo "=== Staged firehose headers ==="
+          ls -la "$SDK/usr/local/include/firehose/"
           cd "$RUNNER_TEMP/work/libdispatch"
           xcodebuild install -sdk macosx -target libfirehose_kernel \
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            HEADER_SEARCH_PATHS="$SDK/usr/local/include $SDK/usr/local/include/firehose $RUNNER_TEMP/work/libdispatch/src/firehose $RUNNER_TEMP/work/libdispatch/firehose $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
+            HEADER_SEARCH_PATHS="$SDK/usr/local/include $SDK/usr/local/include/firehose $RUNNER_TEMP/work/libdispatch/os $RUNNER_TEMP/work/libdispatch/src/firehose $RUNNER_TEMP/work/libdispatch/private $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
             OTHER_CFLAGS="-Wno-error" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
           sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
           sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
+          # Fix Xcode's double-"lib" archive name if present
+          if [ -f "$SDK/usr/local/lib/kernel/liblibfirehose_kernel.a" ] && [ ! -f "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
+            sudo ln -sf liblibfirehose_kernel.a "$SDK/usr/local/lib/kernel/libfirehose_kernel.a"
+          fi
           echo "=== Firehose artifacts ==="
-          find "$FHROOT" -name "*.a" 2>/dev/null || true
           ls -la "$SDK/usr/local/lib/kernel/" || true
           tail -n 20 "$RUNNER_TEMP/firehose.log"
 
       - name: Apply Xcode 16 + open-source link patches to xnu-8796.141.3
         run: |
           cd "$RUNNER_TEMP/work/xnu"
-          echo "=== KernelSupport references ==="
-          grep -rn "KernelSupport" makedefs/ config/ | head -n 30 || true
-          echo "=== libfirehose references ==="
-          grep -rn "firehose_kernel" makedefs/ config/ | head -n 20 || true
-
-          # Create empty arm64 stub archive for libVMAPPLE.os.DEVELOPMENT.a so ld64 reveals exact missing symbols
           cat <<'EOF' > "$RUNNER_TEMP/stubs/empty.c"
           void _ki5k_empty_stub(void) {}
           EOF
@@ -101,7 +101,6 @@ jobs:
           import sys, pathlib, re
           stubs_dir = sys.argv[1]
 
-          # 1. Remove removed clang flag
           for p in pathlib.Path("makedefs").rglob("*"):
               if p.is_file():
                   try:
@@ -121,7 +120,6 @@ jobs:
                       p.write_text(s)
                       print("Patched:", p)
 
-          # Also check config/ for /System/Library/KernelSupport
           for p in pathlib.Path("config").rglob("*"):
               if p.is_file():
                   try:
@@ -132,7 +130,6 @@ jobs:
                       p.write_text(s.replace("/System/Library/KernelSupport", stubs_dir))
                       print("Patched:", p)
 
-          # 2. Fix uio_stackbuf_t alignment error in Clang 17+
           uio = pathlib.Path("bsd/sys/uio_internal.h")
           us = uio.read_text()
           old_uio = "typedef char __attribute__((aligned(_Alignof(union iovecs)))) uio_stackbuf_t;"
@@ -140,7 +137,6 @@ jobs:
           uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
           print("Patched bsd/sys/uio_internal.h")
 
-          # 3. Add kernelContent field to ALL struct IORPC definitions for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
               ir = iorpc.read_text()
               if "kernelContent" not in ir:
@@ -183,6 +179,7 @@ jobs:
           fi
           ls -lh "$RUNNER_TEMP/out/"
           file "$RUNNER_TEMP/out/"kernel* 2>/dev/null || true
+          otool -h "$RUNNER_TEMP/out/"kernel.development.* 2>/dev/null || true
 
       - name: Upload build artifacts
         if: always()
