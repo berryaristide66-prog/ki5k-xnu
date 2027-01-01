@@ -1,194 +1,28 @@
-name: Build XNU-8796 (ARM64 for KI5k)
+name: Inspect XNU ARM64 Sources
 
 on:
   workflow_dispatch:
-    inputs:
-      xnu_tag:
-        description: "XNU tag"
-        required: false
-        default: "xnu-8796.141.3"
-      machine_config:
-        description: "MACHINE_CONFIG (e.g. VMAPPLE or T8015)"
-        required: false
-        default: "VMAPPLE"
 
 jobs:
-  build-xnu:
+  inspect:
     runs-on: macos-15-intel
-    timeout-minutes: 45
-
+    timeout-minutes: 10
     steps:
-      - name: Check Xcode environment
+      - name: Check osfmk/arm64 & configs in xnu-8796.141.3
         run: |
-          sw_vers
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-path
-          xcrun --sdk macosx --show-sdk-version
-
-      - name: Resolve matching dependency tags
-        id: tags
-        run: |
-          AV_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/AvailabilityVersions.git 'refs/tags/AvailabilityVersions-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          LP_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libplatform.git 'refs/tags/libplatform-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-141*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          if [ -z "$LD_TAG" ]; then
-            LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-14*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          fi
-          echo "XNU=${{ github.event.inputs.xnu_tag }} AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
-          echo "av=$AV_TAG" >> "$GITHUB_OUTPUT"
-          echo "lp=$LP_TAG" >> "$GITHUB_OUTPUT"
-          echo "ld=$LD_TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Clone Apple open-source repos (shallow)
-        run: |
-          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/fakeroot" "$RUNNER_TEMP/stubs"
-          cd "$RUNNER_TEMP/work"
-          git clone --depth 1 --branch "${{ github.event.inputs.xnu_tag }}" https://github.com/apple-oss-distributions/xnu.git
-          git clone --depth 1 --branch "${{ steps.tags.outputs.av }}" https://github.com/apple-oss-distributions/AvailabilityVersions.git
-          git clone --depth 1 --branch "${{ steps.tags.outputs.lp }}" https://github.com/apple-oss-distributions/libplatform.git
-          git clone --depth 1 --branch "${{ steps.tags.outputs.ld }}" https://github.com/apple-oss-distributions/libdispatch.git
-
-      - name: Install availability.pl + libplatform os/ headers
-        run: |
-          set -o pipefail
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
-          FAKEROOT="$RUNNER_TEMP/fakeroot"
-          cd "$RUNNER_TEMP/work/AvailabilityVersions"
-          make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log"
-          sudo mkdir -p "$SDK/usr/local/libexec" "$SDK/usr/local/include/os" "$SDK/usr/local/include/firehose" "$SDK/usr/local/lib/kernel"
-          sudo cp "$FAKEROOT/usr/local/libexec/availability.pl" "$SDK/usr/local/libexec/availability.pl"
-          sudo chmod +x "$SDK/usr/local/libexec/availability.pl"
-          sudo cp -R "$RUNNER_TEMP/work/libplatform/include/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
-          sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
-
-      - name: Build & install libfirehose_kernel (ARM64)
-        run: |
-          set -o pipefail
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
-          FHROOT="$RUNNER_TEMP/fhroot"
-          mkdir -p "$FHROOT"
-          echo "=== Locating firehose headers ==="
-          find "$RUNNER_TEMP/work" -name "firehose*.h" | head -n 40
-          find "$RUNNER_TEMP/work" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/firehose/" \;
-          find "$RUNNER_TEMP/work" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/" \;
-          sudo cp -R "$RUNNER_TEMP/work/libdispatch/os/"*.h "$SDK/usr/local/include/os/" 2>/dev/null || true
-          cd "$RUNNER_TEMP/work/libdispatch"
-          xcodebuild install -sdk macosx -target libfirehose_kernel \
-            ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
-            CODE_SIGNING_ALLOWED=NO \
-            BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            OTHER_CFLAGS="-Wno-error -I$SDK/usr/local/include/firehose -I$SDK/usr/local/include -I$RUNNER_TEMP/work/xnu/osfmk -I$RUNNER_TEMP/work/xnu/libkern -I$RUNNER_TEMP/work/xnu/bsd -I$SDK/usr/include" \
-            2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
-          sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
-          sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
-          if [ -f "$SDK/usr/local/lib/kernel/liblibfirehose_kernel.a" ] && [ ! -f "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
-            sudo ln -sf liblibfirehose_kernel.a "$SDK/usr/local/lib/kernel/libfirehose_kernel.a"
-          fi
-          # Guarantee linker proceeds past -lfirehose_kernel so we see EVERY remaining symbol if needed
-          if [ ! -f "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
-            echo "FALLBACK: creating empty stub libfirehose_kernel.a to inspect exact undefined symbols"
-            echo "void _ki5k_fh_stub(void) {}" > "$RUNNER_TEMP/stubs/fh_stub.c"
-            clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/fh_stub.c" -o "$RUNNER_TEMP/stubs/fh_stub.o"
-            sudo libtool -static -o "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" "$RUNNER_TEMP/stubs/fh_stub.o"
-          fi
-          ls -la "$SDK/usr/local/lib/kernel/"
-          tail -n 15 "$RUNNER_TEMP/firehose.log"
-
-      - name: Apply Xcode 16 + open-source link patches to xnu-8796.141.3
-        run: |
-          cd "$RUNNER_TEMP/work/xnu"
-          echo "void _ki5k_empty_stub(void) {}" > "$RUNNER_TEMP/stubs/empty.c"
-          clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/empty.c" -o "$RUNNER_TEMP/stubs/empty.o"
-          libtool -static -o "$RUNNER_TEMP/stubs/libVMAPPLE.os.DEVELOPMENT.a" "$RUNNER_TEMP/stubs/empty.o"
-
-          python3 - "$RUNNER_TEMP/stubs" <<'PY'
-          import sys, pathlib, re
-          stubs_dir = sys.argv[1]
-
-          for p in pathlib.Path("makedefs").rglob("*"):
-              if p.is_file():
-                  try:
-                      s = p.read_text()
-                  except Exception:
-                      continue
-                  changed = False
-                  if "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" in s:
-                      s = re.sub(
-                          r'(-Xclang\s+)?-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang',
-                          '', s)
-                      changed = True
-                  if "/System/Library/KernelSupport" in s:
-                      s = s.replace("/System/Library/KernelSupport", stubs_dir)
-                      changed = True
-                  if changed:
-                      p.write_text(s)
-                      print("Patched:", p)
-
-          for p in pathlib.Path("config").rglob("*"):
-              if p.is_file():
-                  try:
-                      s = p.read_text()
-                  except Exception:
-                      continue
-                  if "/System/Library/KernelSupport" in s:
-                      p.write_text(s.replace("/System/Library/KernelSupport", stubs_dir))
-                      print("Patched:", p)
-
-          uio = pathlib.Path("bsd/sys/uio_internal.h")
-          us = uio.read_text()
-          old_uio = "typedef char __attribute__((aligned(_Alignof(union iovecs)))) uio_stackbuf_t;"
-          assert old_uio in us
-          uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
-          print("Patched bsd/sys/uio_internal.h")
-
-          for iorpc in pathlib.Path(".").rglob("IORPC.h"):
-              ir = iorpc.read_text()
-              if "kernelContent" not in ir:
-                  new_ir, n = re.subn(
-                      r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)',
-                      r'\1\n    IORPCMessage * kernelContent;',
-                      ir, flags=re.S)
-                  if n:
-                      iorpc.write_text(new_ir)
-                      print(f"Patched {n} struct IORPC in {iorpc}")
-          PY
-
-      - name: Compile & Link XNU-8796.141.3 (ARM64)
-        run: |
-          set -o pipefail
-          cd "$RUNNER_TEMP/work/xnu"
-          NCPU=$(sysctl -n hw.ncpu)
-          make -j"$NCPU" \
-            SDKROOT=macosx \
-            ARCH_CONFIGS=ARM64 \
-            MACHINE_CONFIGS="${{ github.event.inputs.machine_config }}" \
-            KERNEL_CONFIGS=DEVELOPMENT \
-            BUILD_WERROR=0 \
-            DO_CTFMERGE=0 \
-            LOGCOLORS=n \
-            SRCROOT="$PWD" \
-            OBJROOT="$RUNNER_TEMP/xnu_obj" \
-            SYMROOT="$RUNNER_TEMP/xnu_sym" \
-            DSTROOT="$RUNNER_TEMP/xnu_dst" \
-            BUILD_LTO=0 \
-            2>&1 | tee "$RUNNER_TEMP/xnu_build.log"
-
-      - name: Collect outputs & logs
-        if: always()
-        run: |
-          mkdir -p "$RUNNER_TEMP/out"
-          cp "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/out/" 2>/dev/null || true
-          if [ -d "$RUNNER_TEMP/xnu_sym" ]; then
-            find "$RUNNER_TEMP/xnu_sym" -maxdepth 3 -name "kernel*" -type f -exec cp {} "$RUNNER_TEMP/out/" \;
-          fi
-          ls -lh "$RUNNER_TEMP/out/"
-          file "$RUNNER_TEMP/out/"kernel* 2>/dev/null || true
-          otool -h "$RUNNER_TEMP/out/"kernel.development.* 2>/dev/null || true
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ki5k-xnu-build
-          path: ${{ runner.temp }}/out/
-          retention-days: 14
+          mkdir -p "$RUNNER_TEMP/i" && cd "$RUNNER_TEMP/i"
+          git clone --depth 1 --branch xnu-8796.141.3 https://github.com/apple-oss-distributions/xnu.git
+          echo "=== xnu-8796.141.3 osfmk/arm64/ ==="
+          ls -la xnu/osfmk/arm64/
+          echo "=== xnu-8796.141.3 osfmk/arm64/pmap/ ==="
+          ls -la xnu/osfmk/arm64/pmap/ 2>/dev/null || echo "(no pmap dir)"
+          echo "=== xnu-8796.141.3 config/ ==="
+          ls -la xnu/config/
+          echo "=== MASTER.arm64 machine lines ==="
+          grep -E "^(machine|config|options.*ARM|cpu)" xnu/osfmk/conf/MASTER.arm64 2>/dev/null | head -n 60
+          echo "=== files.arm64 mentions of start.s / locore.s / pmap.c ==="
+          grep -nE "start\.s|locore\.s|caches_asm\.s|pmap\.c|copyio" xnu/osfmk/conf/files.arm64 | head -n 30
+          echo "=== makedefs/MakeInc.def mentions of KernelSupport or arm64e ==="
+          grep -rnE "KernelSupport|ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG|arm64e" xnu/makedefs/ | head -n 40
+          echo "=== Also check earlier xnu tags (xnu-8020 / xnu-7195) ==="
+          git ls-remote --tags --refs https://github.com/apple-oss-distributions/xnu.git 'refs/tags/xnu-8020*' 'refs/tags/xnu-7195*' | awk -F/ '{print $3}' | sort -V | tail -n 10
