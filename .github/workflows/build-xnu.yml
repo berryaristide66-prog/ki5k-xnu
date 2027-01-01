@@ -25,12 +25,15 @@ jobs:
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
 
-      - name: Resolve dependency tags
+      - name: Resolve matching dependency tags
         id: tags
         run: |
           AV_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/AvailabilityVersions.git 'refs/tags/AvailabilityVersions-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
           LP_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libplatform.git 'refs/tags/libplatform-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-141*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          if [ -z "$LD_TAG" ]; then
+            LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-14*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          fi
           echo "XNU=${{ github.event.inputs.xnu_tag }} AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
           echo "av=$AV_TAG" >> "$GITHUB_OUTPUT"
           echo "lp=$LP_TAG" >> "$GITHUB_OUTPUT"
@@ -64,36 +67,37 @@ jobs:
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FHROOT="$RUNNER_TEMP/fhroot"
           mkdir -p "$FHROOT"
-          # Stage EVERY firehose header + os/ headers from libdispatch into SDK
-          find "$RUNNER_TEMP/work/libdispatch" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/firehose/" \;
-          find "$RUNNER_TEMP/work/libdispatch" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/" \;
+          echo "=== Locating firehose headers ==="
+          find "$RUNNER_TEMP/work" -name "firehose*.h" | head -n 40
+          find "$RUNNER_TEMP/work" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/firehose/" \;
+          find "$RUNNER_TEMP/work" -name "firehose*.h" -exec sudo cp {} "$SDK/usr/local/include/" \;
           sudo cp -R "$RUNNER_TEMP/work/libdispatch/os/"*.h "$SDK/usr/local/include/os/" 2>/dev/null || true
-          echo "=== Staged firehose headers ==="
-          ls -la "$SDK/usr/local/include/firehose/"
           cd "$RUNNER_TEMP/work/libdispatch"
           xcodebuild install -sdk macosx -target libfirehose_kernel \
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            HEADER_SEARCH_PATHS="$SDK/usr/local/include $SDK/usr/local/include/firehose $RUNNER_TEMP/work/libdispatch/os $RUNNER_TEMP/work/libdispatch/src/firehose $RUNNER_TEMP/work/libdispatch/private $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
-            OTHER_CFLAGS="-Wno-error" \
+            OTHER_CFLAGS="-Wno-error -I$SDK/usr/local/include/firehose -I$SDK/usr/local/include -I$RUNNER_TEMP/work/xnu/osfmk -I$RUNNER_TEMP/work/xnu/libkern -I$RUNNER_TEMP/work/xnu/bsd -I$SDK/usr/include" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
           sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
           sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
-          # Fix Xcode's double-"lib" archive name if present
           if [ -f "$SDK/usr/local/lib/kernel/liblibfirehose_kernel.a" ] && [ ! -f "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
             sudo ln -sf liblibfirehose_kernel.a "$SDK/usr/local/lib/kernel/libfirehose_kernel.a"
           fi
-          echo "=== Firehose artifacts ==="
-          ls -la "$SDK/usr/local/lib/kernel/" || true
-          tail -n 20 "$RUNNER_TEMP/firehose.log"
+          # Guarantee linker proceeds past -lfirehose_kernel so we see EVERY remaining symbol if needed
+          if [ ! -f "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
+            echo "FALLBACK: creating empty stub libfirehose_kernel.a to inspect exact undefined symbols"
+            echo "void _ki5k_fh_stub(void) {}" > "$RUNNER_TEMP/stubs/fh_stub.c"
+            clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/fh_stub.c" -o "$RUNNER_TEMP/stubs/fh_stub.o"
+            sudo libtool -static -o "$SDK/usr/local/lib/kernel/libfirehose_kernel.a" "$RUNNER_TEMP/stubs/fh_stub.o"
+          fi
+          ls -la "$SDK/usr/local/lib/kernel/"
+          tail -n 15 "$RUNNER_TEMP/firehose.log"
 
       - name: Apply Xcode 16 + open-source link patches to xnu-8796.141.3
         run: |
           cd "$RUNNER_TEMP/work/xnu"
-          cat <<'EOF' > "$RUNNER_TEMP/stubs/empty.c"
-          void _ki5k_empty_stub(void) {}
-          EOF
+          echo "void _ki5k_empty_stub(void) {}" > "$RUNNER_TEMP/stubs/empty.c"
           clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/empty.c" -o "$RUNNER_TEMP/stubs/empty.o"
           libtool -static -o "$RUNNER_TEMP/stubs/libVMAPPLE.os.DEVELOPMENT.a" "$RUNNER_TEMP/stubs/empty.o"
 
