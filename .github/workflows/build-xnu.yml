@@ -38,7 +38,7 @@ jobs:
 
       - name: Clone Apple open-source repos (shallow)
         run: |
-          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/fakeroot"
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/fakeroot" "$RUNNER_TEMP/stubs"
           cd "$RUNNER_TEMP/work"
           git clone --depth 1 --branch "${{ github.event.inputs.xnu_tag }}" https://github.com/apple-oss-distributions/xnu.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.av }}" https://github.com/apple-oss-distributions/AvailabilityVersions.git
@@ -64,80 +64,96 @@ jobs:
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FHROOT="$RUNNER_TEMP/fhroot"
           mkdir -p "$FHROOT"
+          # Stage firehose headers where firehose_buffer.c expects them
+          sudo cp -R "$RUNNER_TEMP/work/libdispatch/src/firehose/"*.h "$SDK/usr/local/include/firehose/" 2>/dev/null || true
+          sudo cp -R "$RUNNER_TEMP/work/libdispatch/private/firehose/"*.h "$SDK/usr/local/include/firehose/" 2>/dev/null || true
           cd "$RUNNER_TEMP/work/libdispatch"
           xcodebuild install -sdk macosx -target libfirehose_kernel \
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
+            HEADER_SEARCH_PATHS="$SDK/usr/local/include $SDK/usr/local/include/firehose $RUNNER_TEMP/work/libdispatch/src/firehose $RUNNER_TEMP/work/libdispatch/firehose $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
             OTHER_CFLAGS="-Wno-error" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
           sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
           sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
           echo "=== Firehose artifacts ==="
+          find "$FHROOT" -name "*.a" 2>/dev/null || true
           ls -la "$SDK/usr/local/lib/kernel/" || true
-          tail -n 25 "$RUNNER_TEMP/firehose.log"
+          tail -n 20 "$RUNNER_TEMP/firehose.log"
 
-      - name: Apply Xcode 16 compatibility patches to xnu-8796.141.3
+      - name: Apply Xcode 16 + open-source link patches to xnu-8796.141.3
         run: |
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
           cd "$RUNNER_TEMP/work/xnu"
-          echo "=== Checking SDK for DriverKit IORPC.h ==="
-          find "$SDK" -name "IORPC.h" 2>/dev/null || true
-          python3 - <<'PY'
-          import pathlib, re
+          echo "=== KernelSupport references ==="
+          grep -rn "KernelSupport" makedefs/ config/ | head -n 30 || true
+          echo "=== libfirehose references ==="
+          grep -rn "firehose_kernel" makedefs/ config/ | head -n 20 || true
 
-          # 1. Remove removed clang flag from makedefs
+          # Create empty arm64 stub archive for libVMAPPLE.os.DEVELOPMENT.a so ld64 reveals exact missing symbols
+          cat <<'EOF' > "$RUNNER_TEMP/stubs/empty.c"
+          void _ki5k_empty_stub(void) {}
+          EOF
+          clang -target arm64-apple-macos13.0 -mkernel -c "$RUNNER_TEMP/stubs/empty.c" -o "$RUNNER_TEMP/stubs/empty.o"
+          libtool -static -o "$RUNNER_TEMP/stubs/libVMAPPLE.os.DEVELOPMENT.a" "$RUNNER_TEMP/stubs/empty.o"
+
+          python3 - "$RUNNER_TEMP/stubs" <<'PY'
+          import sys, pathlib, re
+          stubs_dir = sys.argv[1]
+
+          # 1. Remove removed clang flag
           for p in pathlib.Path("makedefs").rglob("*"):
               if p.is_file():
                   try:
                       s = p.read_text()
                   except Exception:
                       continue
+                  changed = False
                   if "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" in s:
-                      ns = re.sub(
+                      s = re.sub(
                           r'(-Xclang\s+)?-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang',
-                          '',
-                          s,
-                      )
-                      p.write_text(ns)
-                      print("Patched clang flag in:", p)
+                          '', s)
+                      changed = True
+                  if "/System/Library/KernelSupport" in s:
+                      s = s.replace("/System/Library/KernelSupport", stubs_dir)
+                      changed = True
+                  if changed:
+                      p.write_text(s)
+                      print("Patched:", p)
 
-          # 2. Fix uio_stackbuf_t alignment-of-array-element error in Clang 17+
+          # Also check config/ for /System/Library/KernelSupport
+          for p in pathlib.Path("config").rglob("*"):
+              if p.is_file():
+                  try:
+                      s = p.read_text()
+                  except Exception:
+                      continue
+                  if "/System/Library/KernelSupport" in s:
+                      p.write_text(s.replace("/System/Library/KernelSupport", stubs_dir))
+                      print("Patched:", p)
+
+          # 2. Fix uio_stackbuf_t alignment error in Clang 17+
           uio = pathlib.Path("bsd/sys/uio_internal.h")
           us = uio.read_text()
           old_uio = "typedef char __attribute__((aligned(_Alignof(union iovecs)))) uio_stackbuf_t;"
-          assert old_uio in us, "uio_stackbuf_t typedef not found!"
+          assert old_uio in us
           uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
           print("Patched bsd/sys/uio_internal.h")
 
           # 3. Add kernelContent field to ALL struct IORPC definitions for Xcode 16 iig
           for iorpc in pathlib.Path(".").rglob("IORPC.h"):
-              print("Checking:", iorpc)
               ir = iorpc.read_text()
-              if "kernelContent" in ir:
-                  print("  already has kernelContent")
-                  continue
-              new_ir, n = re.subn(
-                  r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)',
-                  r'\1\n    IORPCMessage * kernelContent;',
-                  ir,
-                  flags=re.S,
-              )
-              if n:
-                  iorpc.write_text(new_ir)
-                  print(f"  patched {n} struct IORPC block(s) in {iorpc}")
-              else:
-                  print("  no matching struct IORPC block")
-
-          print("--- iokit/DriverKit/IORPC.h (around struct IORPC) ---")
-          lines = pathlib.Path("iokit/DriverKit/IORPC.h").read_text().splitlines()
-          for i, line in enumerate(lines, 1):
-              if "struct IORPC" in line or "kernelContent" in line or "replySize" in line:
-                  print(f"  {i}: {line}")
+              if "kernelContent" not in ir:
+                  new_ir, n = re.subn(
+                      r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)',
+                      r'\1\n    IORPCMessage * kernelContent;',
+                      ir, flags=re.S)
+                  if n:
+                      iorpc.write_text(new_ir)
+                      print(f"Patched {n} struct IORPC in {iorpc}")
           PY
 
-      - name: Compile XNU-8796.141.3 (ARM64)
+      - name: Compile & Link XNU-8796.141.3 (ARM64)
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/work/xnu"
