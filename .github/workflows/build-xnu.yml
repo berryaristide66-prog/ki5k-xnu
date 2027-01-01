@@ -96,6 +96,9 @@ jobs:
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/work/xnu"
+          # Remove deprecated Clang flag dropped in Xcode 16 (handle -Xclang pair too!)
+          grep -rl "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" makedefs/ | \
+            xargs sed -i '' -E 's/-Xclang[[:space:]]+-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang//g; s/-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang//g'
           NCPU=$(sysctl -n hw.ncpu)
           make -j"$NCPU" \
             SDKROOT=macosx \
