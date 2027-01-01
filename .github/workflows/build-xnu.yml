@@ -24,7 +24,6 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
-          sysctl -n hw.ncpu hw.memsize
 
       - name: Resolve XNU-8796 & dependency tags
         id: tags
@@ -35,16 +34,13 @@ jobs:
             XNU_TAG="${{ github.event.inputs.xnu_tag }}"
           fi
           AV_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/AvailabilityVersions.git 'refs/tags/AvailabilityVersions-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          DT_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/dtrace.git 'refs/tags/dtrace-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
+          LP_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libplatform.git 'refs/tags/libplatform-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
           LD_TAG=$(git ls-remote --tags --refs https://github.com/apple-oss-distributions/libdispatch.git 'refs/tags/libdispatch-*' | awk -F/ '{print $3}' | sort -V | tail -n 1)
-          echo "XNU_TAG=$XNU_TAG"
-          echo "AV_TAG=$AV_TAG"
-          echo "DT_TAG=$DT_TAG"
-          echo "LD_TAG=$LD_TAG"
+          echo "XNU=$XNU_TAG AV=$AV_TAG LP=$LP_TAG LD=$LD_TAG"
           {
             echo "xnu=$XNU_TAG"
             echo "av=$AV_TAG"
-            echo "dt=$DT_TAG"
+            echo "lp=$LP_TAG"
             echo "ld=$LD_TAG"
           } >> "$GITHUB_OUTPUT"
 
@@ -54,53 +50,70 @@ jobs:
           cd "$RUNNER_TEMP/work"
           git clone --depth 1 --branch "${{ steps.tags.outputs.xnu }}" https://github.com/apple-oss-distributions/xnu.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.av }}" https://github.com/apple-oss-distributions/AvailabilityVersions.git
-          git clone --depth 1 --branch "${{ steps.tags.outputs.dt }}" https://github.com/apple-oss-distributions/dtrace.git
+          git clone --depth 1 --branch "${{ steps.tags.outputs.lp }}" https://github.com/apple-oss-distributions/libplatform.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.ld }}" https://github.com/apple-oss-distributions/libdispatch.git
-          echo "=== Available ARM64 machine configs in XNU ==="
-          ls xnu/config/ | grep -i -E "MASTER|arm|t80|vm" || true
-          grep -h "^machine" xnu/osfmk/conf/MASTER.arm64 2>/dev/null || true
 
-      - name: Build AvailabilityVersions & dtrace (ctf tools)
+      - name: Install AvailabilityVersions + libplatform headers into SDK
         run: |
           set -o pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           FAKEROOT="$RUNNER_TEMP/fakeroot"
-          mkdir -p "$FAKEROOT/usr/local/libexec" "$FAKEROOT/usr/local/bin"
 
-          echo "=== AvailabilityVersions ==="
           cd "$RUNNER_TEMP/work/AvailabilityVersions"
-          make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log" || true
-          ls -la "$FAKEROOT/usr/local/libexec" 2>/dev/null || true
+          make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log"
+          chmod +x "$FAKEROOT/usr/local/libexec/availability.pl"
+          sudo ditto "$FAKEROOT" "$SDK"
+          ls -la "$SDK/usr/local/libexec/availability.pl"
 
-          echo "=== dtrace (ctfconvert/ctfmerge) ==="
-          cd "$RUNNER_TEMP/work/dtrace"
-          xcodebuild install -sdk macosx -target ctfconvert -target ctfmerge -target ctfdump \
-            ARCHS="arm64" DSTROOT="$FAKEROOT" \
-            OTHER_CFLAGS="-I$FAKEROOT/usr/local/include" \
-            2>&1 | tee "$RUNNER_TEMP/dtrace.log" || true
-          find "$FAKEROOT" -maxdepth 4 -type f | head -n 40
+          # Install libplatform os/atomic_private.h & friends into SDK
+          sudo mkdir -p "$SDK/usr/local/include/os" "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/os"
+          sudo cp -R "$RUNNER_TEMP/work/libplatform/include/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
+          sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
+          sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/os/" 2>/dev/null || true
+          ls -la "$SDK/usr/local/include/os/atomic_private.h" || true
 
-      - name: Build libfirehose_kernel
+      - name: Install XNU exported headers into SDK
         run: |
           set -o pipefail
-          FAKEROOT="$RUNNER_TEMP/fakeroot"
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          HDRROOT="$RUNNER_TEMP/xnu_hdrs"
+          mkdir -p "$HDRROOT"
+          cd "$RUNNER_TEMP/work/xnu"
+          NCPU=$(sysctl -n hw.ncpu)
+          make -j"$NCPU" installhdrs \
+            SDKROOT=macosx \
+            ARCH_CONFIGS=ARM64 \
+            MACHINE_CONFIGS="${{ github.event.inputs.machine_config }}" \
+            KERNEL_CONFIGS=DEVELOPMENT \
+            BUILD_WERROR=0 \
+            DO_CTFMERGE=0 \
+            SRCROOT="$PWD" \
+            OBJROOT="$RUNNER_TEMP/hdr_obj" \
+            SYMROOT="$RUNNER_TEMP/hdr_sym" \
+            DSTROOT="$HDRROOT" \
+            2>&1 | tee "$RUNNER_TEMP/xnu_hdrs.log" || true
+          sudo ditto "$HDRROOT" "$SDK" || true
+
+      - name: Build & install libfirehose_kernel (ARM64)
+        run: |
+          set -o pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          FHROOT="$RUNNER_TEMP/fhroot"
+          mkdir -p "$FHROOT"
           cd "$RUNNER_TEMP/work/libdispatch"
           xcodebuild install -sdk macosx -target libfirehose_kernel \
-            ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FAKEROOT" \
+            ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
+            CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
-          find "$FAKEROOT" -name "*firehose*" | head -n 30
+          sudo ditto "$FHROOT" "$SDK" || true
+          find "$SDK/usr/local/lib" -name "*firehose*" 2>/dev/null || true
 
       - name: Compile XNU-8796 (ARM64)
         run: |
           set -o pipefail
-          FAKEROOT="$RUNNER_TEMP/fakeroot"
-          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-          export PATH="$FAKEROOT/usr/local/bin:$FAKEROOT/usr/local/libexec:$PATH"
           cd "$RUNNER_TEMP/work/xnu"
           NCPU=$(sysctl -n hw.ncpu)
-
-          # First inspect supported configs & build
           make -j"$NCPU" \
             SDKROOT=macosx \
             ARCH_CONFIGS=ARM64 \
