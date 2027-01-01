@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       xnu_tag:
-        description: "XNU tag (auto = latest xnu-8796.*)"
+        description: "XNU tag"
         required: false
         default: "xnu-8796.141.3"
       machine_config:
@@ -69,22 +69,25 @@ jobs:
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
-            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
+            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/osfmk $RUNNER_TEMP/work/xnu/libkern $RUNNER_TEMP/work/xnu/bsd $SDK/usr/include" \
             OTHER_CFLAGS="-Wno-error" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
           sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
           sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
           echo "=== Firehose artifacts ==="
-          find "$SDK/usr/local/lib" -name "*firehose*" 2>/dev/null || true
-          tail -n 20 "$RUNNER_TEMP/firehose.log"
+          ls -la "$SDK/usr/local/lib/kernel/" || true
+          tail -n 25 "$RUNNER_TEMP/firehose.log"
 
       - name: Apply Xcode 16 compatibility patches to xnu-8796.141.3
         run: |
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
           cd "$RUNNER_TEMP/work/xnu"
+          echo "=== Checking SDK for DriverKit IORPC.h ==="
+          find "$SDK" -name "IORPC.h" 2>/dev/null || true
           python3 - <<'PY'
           import pathlib, re
 
-          # 1. Remove removed clang flag -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang
+          # 1. Remove removed clang flag from makedefs
           for p in pathlib.Path("makedefs").rglob("*"):
               if p.is_file():
                   try:
@@ -92,7 +95,11 @@ jobs:
                   except Exception:
                       continue
                   if "enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" in s:
-                      ns = re.sub(r'(-Xclang\s+)?-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang', '', s)
+                      ns = re.sub(
+                          r'(-Xclang\s+)?-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang',
+                          '',
+                          s,
+                      )
                       p.write_text(ns)
                       print("Patched clang flag in:", p)
 
@@ -104,15 +111,30 @@ jobs:
           uio.write_text(us.replace(old_uio, "typedef char uio_stackbuf_t;"))
           print("Patched bsd/sys/uio_internal.h")
 
-          # 3. Add kernelContent field to IORPC for Xcode 16's newer iig
-          iorpc = pathlib.Path("iokit/DriverKit/IORPC.h")
-          ir = iorpc.read_text()
-          if "kernelContent" not in ir:
-              m = re.search(r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)', ir, re.S)
-              assert m, "struct IORPC replySize not found!"
-              ir = ir[:m.end()] + "\n    IORPCMessage * kernelContent;" + ir[m.end():]
-              iorpc.write_text(ir)
-              print("Patched iokit/DriverKit/IORPC.h (added kernelContent)")
+          # 3. Add kernelContent field to ALL struct IORPC definitions for Xcode 16 iig
+          for iorpc in pathlib.Path(".").rglob("IORPC.h"):
+              print("Checking:", iorpc)
+              ir = iorpc.read_text()
+              if "kernelContent" in ir:
+                  print("  already has kernelContent")
+                  continue
+              new_ir, n = re.subn(
+                  r'(struct\s+IORPC\s*\{[^}]*?replySize\s*;)',
+                  r'\1\n    IORPCMessage * kernelContent;',
+                  ir,
+                  flags=re.S,
+              )
+              if n:
+                  iorpc.write_text(new_ir)
+                  print(f"  patched {n} struct IORPC block(s) in {iorpc}")
+              else:
+                  print("  no matching struct IORPC block")
+
+          print("--- iokit/DriverKit/IORPC.h (around struct IORPC) ---")
+          lines = pathlib.Path("iokit/DriverKit/IORPC.h").read_text().splitlines()
+          for i, line in enumerate(lines, 1):
+              if "struct IORPC" in line or "kernelContent" in line or "replySize" in line:
+                  print(f"  {i}: {line}")
           PY
 
       - name: Compile XNU-8796.141.3 (ARM64)
