@@ -18,8 +18,14 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Check Xcode & SDK environment
+      - name: Check Xcode versions & pick oldest matching SDK
         run: |
+          ls -d /Applications/Xcode*.app
+          OLDEST_XC=$(ls -d /Applications/Xcode_15*.app /Applications/Xcode_14*.app 2>/dev/null | sort -V | head -n 1 || true)
+          if [ -n "$OLDEST_XC" ]; then
+            echo "Selecting $OLDEST_XC"
+            sudo xcode-select -s "$OLDEST_XC/Contents/Developer"
+          fi
           sw_vers
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
@@ -53,7 +59,7 @@ jobs:
           git clone --depth 1 --branch "${{ steps.tags.outputs.lp }}" https://github.com/apple-oss-distributions/libplatform.git
           git clone --depth 1 --branch "${{ steps.tags.outputs.ld }}" https://github.com/apple-oss-distributions/libdispatch.git
 
-      - name: Install AvailabilityVersions + libplatform headers into SDK
+      - name: Install ONLY availability.pl + libplatform os/ headers (keep SDK intact!)
         run: |
           set -o pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
@@ -61,38 +67,13 @@ jobs:
 
           cd "$RUNNER_TEMP/work/AvailabilityVersions"
           make install SRCROOT="$PWD" DSTROOT="$FAKEROOT" 2>&1 | tee "$RUNNER_TEMP/av.log"
-          chmod +x "$FAKEROOT/usr/local/libexec/availability.pl"
-          sudo ditto "$FAKEROOT" "$SDK"
-          ls -la "$SDK/usr/local/libexec/availability.pl"
+          sudo mkdir -p "$SDK/usr/local/libexec" "$SDK/usr/local/include/os" "$SDK/usr/local/include/firehose"
+          sudo cp "$FAKEROOT/usr/local/libexec/availability.pl" "$SDK/usr/local/libexec/availability.pl"
+          sudo chmod +x "$SDK/usr/local/libexec/availability.pl"
 
-          # Install libplatform os/atomic_private.h & friends into SDK
-          sudo mkdir -p "$SDK/usr/local/include/os" "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/os"
+          # Copy ONLY os/ private headers (never touch sys/cdefs.h!)
           sudo cp -R "$RUNNER_TEMP/work/libplatform/include/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
           sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/usr/local/include/os/" 2>/dev/null || true
-          sudo cp -R "$RUNNER_TEMP/work/libplatform/private/os/"* "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/os/" 2>/dev/null || true
-          ls -la "$SDK/usr/local/include/os/atomic_private.h" || true
-
-      - name: Install XNU exported headers into SDK
-        run: |
-          set -o pipefail
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
-          HDRROOT="$RUNNER_TEMP/xnu_hdrs"
-          mkdir -p "$HDRROOT"
-          cd "$RUNNER_TEMP/work/xnu"
-          NCPU=$(sysctl -n hw.ncpu)
-          make -j"$NCPU" installhdrs \
-            SDKROOT=macosx \
-            ARCH_CONFIGS=ARM64 \
-            MACHINE_CONFIGS="${{ github.event.inputs.machine_config }}" \
-            KERNEL_CONFIGS=DEVELOPMENT \
-            BUILD_WERROR=0 \
-            DO_CTFMERGE=0 \
-            SRCROOT="$PWD" \
-            OBJROOT="$RUNNER_TEMP/hdr_obj" \
-            SYMROOT="$RUNNER_TEMP/hdr_sym" \
-            DSTROOT="$HDRROOT" \
-            2>&1 | tee "$RUNNER_TEMP/xnu_hdrs.log" || true
-          sudo ditto "$HDRROOT" "$SDK" || true
 
       - name: Build & install libfirehose_kernel (ARM64)
         run: |
@@ -105,8 +86,10 @@ jobs:
             ARCHS="arm64" VALID_ARCHS="arm64" DSTROOT="$FHROOT" \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
+            HEADER_SEARCH_PATHS="$SDK/usr/local/include $RUNNER_TEMP/work/libplatform/private $RUNNER_TEMP/work/libplatform/include $RUNNER_TEMP/work/xnu/libkern" \
             2>&1 | tee "$RUNNER_TEMP/firehose.log" || true
-          sudo ditto "$FHROOT" "$SDK" || true
+          sudo ditto "$FHROOT/usr/local/lib" "$SDK/usr/local/lib" 2>/dev/null || true
+          sudo ditto "$FHROOT/usr/local/include" "$SDK/usr/local/include" 2>/dev/null || true
           find "$SDK/usr/local/lib" -name "*firehose*" 2>/dev/null || true
 
       - name: Compile XNU-8796 (ARM64)
